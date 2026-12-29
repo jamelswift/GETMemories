@@ -21,7 +21,82 @@ const asset=new Image();asset.src='frames.png';let printStrip=null;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function nextSlot(){return photos.findIndex(p=>!p)}
 function setStatus(t){$('captureHint').textContent=t}
-function drawPhoto(ctx,img,rect,flt){const [x,y,w,h]=rect;ctx.save();ctx.beginPath();ctx.rect(x,y,w,h);ctx.clip();ctx.filter=flt;const s=Math.max(w/img.width,h/img.height);ctx.drawImage(img,x+(w-img.width*s)/2,y+(h-img.height*s)/2,img.width*s,img.height*s);ctx.restore()}
+// Check actual rendering, since an unsupported filter can silently do nothing.
+function supportsPhotoFilter(){
+ const ctx=document.createElement('canvas').getContext('2d');
+ if(!('filter' in ctx))return false;
+ ctx.fillStyle='red';
+ ctx.filter='grayscale(1)';
+ ctx.fillRect(0,0,1,1);
+ const [r,g,b]=ctx.getImageData(0,0,1,1).data;
+ return r>0 && r===g && g===b;
+}
+const nativePhotoFilter=supportsPhotoFilter();
+
+// Compose the CSS color operations once per preset into an RGB transform.
+function toneMatrix(value){
+ const steps=Array.from(value.matchAll(/([a-z-]+)\(([^)]+)\)/g),([,op,v])=>[op,parseFloat(v)]);
+ function transform(r,g,b){
+  for(const [op,t] of steps){
+   if(op==='brightness'){r*=t;g*=t;b*=t}
+   else if(op==='contrast'){
+    const bias=127.5*(1-t);
+    r=r*t+bias;g=g*t+bias;b=b*t+bias;
+   }else if(op==='sepia'){
+    [r,g,b]=[
+     r*(1-t)+t*(.393*r+.769*g+.189*b),
+     g*(1-t)+t*(.349*r+.686*g+.168*b),
+     b*(1-t)+t*(.272*r+.534*g+.131*b)
+    ];
+   }else if(op==='hue-rotate'){
+    const angle=t*Math.PI/180,c=Math.cos(angle),s=Math.sin(angle);
+    const y=.213*r+.715*g+.072*b;
+    [r,g,b]=[y+c*(r-y)+s*(b-y),y+c*(g-y)+s*(.143*r+.14*g-.283*b),y+c*(b-y)+s*(y-r)];
+   }else if(op==='grayscale'||op==='saturate'){
+    const y=op==='grayscale'?.2126*r+.7152*g+.0722*b:.213*r+.715*g+.072*b;
+    const k=op==='grayscale'?1-t:t;
+    r=y+k*(r-y);g=y+k*(g-y);b=y+k*(b-y);
+   }
+  }
+  return [r,g,b];
+ }
+ const bias=transform(0,0,0);
+ const column=rgb=>transform(...rgb).map((v,i)=>v-bias[i]);
+ return [column([1,0,0]),column([0,1,0]),column([0,0,1]),bias];
+}
+const toneMatrices=new Map(tones.map(([,value])=>[value,toneMatrix(value)]));
+function applyTone(data,value){
+ const [red,green,blue,bias]=toneMatrices.get(value);
+ for(let i=0;i<data.length;i+=4){
+  const r=data[i],g=data[i+1],b=data[i+2];
+  for(let j=0;j<3;j++)data[i+j]=r*red[j]+g*green[j]+b*blue[j]+bias[j];
+ }
+}
+function drawPhoto(ctx,img,rect,flt){
+ const [x,y,w,h]=rect;
+ const scale=Math.max(w/img.width,h/img.height);
+ const sw=w/scale,sh=h/scale;
+ const crop=[(img.width-sw)/2,(img.height-sh)/2,sw,sh];
+ if(nativePhotoFilter||flt==='none'){
+  ctx.save();
+  ctx.filter=flt;
+  ctx.drawImage(img,...crop,x,y,w,h);
+  ctx.restore();
+  return;
+ }
+ // Process only the visible crop at output resolution, leaving the frame untouched.
+ const tile=document.createElement('canvas');
+ const transform=ctx.getTransform();
+ tile.width=Math.ceil(w*transform.a);
+ tile.height=Math.ceil(h*transform.d);
+ const tmp=tile.getContext('2d');
+ tmp.drawImage(img,...crop,0,0,tile.width,tile.height);
+ const pixels=tmp.getImageData(0,0,tile.width,tile.height);
+ applyTone(pixels.data,flt);
+ tmp.putImageData(pixels,0,0);
+ ctx.drawImage(tile,x,y,w,h);
+ tile.width=tile.height=0;
+}
 function drawFrame(canvas,index,withPhotos=true,scale=2){
  if(!assetReady)return;
  const f=frameData[index], [x,y,w,h]=f.crop;canvas.width=Math.round(w*scale);canvas.height=Math.round(h*scale);
